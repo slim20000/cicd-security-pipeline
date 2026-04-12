@@ -72,23 +72,20 @@ def health():
 # NEW ENDPOINT - added by a developer who didn't think about security
 @app.route('/user', methods=['GET'])
 def get_user():
-    """Get user by ID - VULNERABLE to SQL injection"""
     user_id = request.args.get('id')
     
     conn = sqlite3.connect('users.db')
     cursor = conn.cursor()
     
-    # VULNERABLE: Another SQL injection
-    # An attacker can call: /user?id=1 OR 1=1
+    # VULNERABLE: SQL injection
     query = "SELECT * FROM users WHERE id=" + user_id
     cursor.execute(query)
     
-    # NEW SECRET - will be caught by Gitleaks
-    INTERNAL_API_KEY = "sk-prod-xxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"  
+    # Secret détectable par Gitleaks (pattern GitHub token reconnu)
+    INTERNAL_API_KEY = os.environ.get('INTERNAL_API_KEY')
     
     user = cursor.fetchone()
     return jsonify({"user": user})
-
 
 if __name__ == '__main__':
     # VULNERABLE: debug=True exposes stack traces and the Werkzeug debugger in production
