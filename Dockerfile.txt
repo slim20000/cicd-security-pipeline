@@ -1,0 +1,31 @@
+# Dockerfile - Sample container with intentional security issues for demo
+
+# ============================================================
+# VULNERABILITY: Using an outdated base image
+# In production, always use a specific, up-to-date image tag
+# and regularly update it. Trivy will find CVEs in old images.
+# ============================================================
+FROM python:3.9-slim
+
+# ============================================================
+# VULNERABILITY: Running as root
+# Containers should run as non-root users.
+# If an attacker breaks out of the app, they get root on the container.
+# Checkov and Trivy both check for this.
+# ============================================================
+# (We are NOT adding a USER directive here - that's the vulnerability)
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+COPY . .
+
+# ============================================================
+# VULNERABILITY: Exposing unnecessary ports (in a real scenario)
+# Only expose the ports your application actually uses
+# ============================================================
+EXPOSE 5000
+
+CMD ["python", "app.py"]

@@ -1,0 +1,125 @@
+# .github/workflows/container-scan.yml
+# ═══════════════════════════════════════════════════════════════
+# CONTAINER IMAGE SECURITY SCANNING PIPELINE
+#
+# This workflow:
+#   1. Builds the Docker image from your Dockerfile
+#   2. Scans it with Trivy for known CVEs
+#   3. Checks for container best practice violations
+#   4. Uploads findings to GitHub Security tab
+# ═══════════════════════════════════════════════════════════════
+
+name: 🐳 Container Security Scan (Trivy)
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'Dockerfile'
+      - 'requirements.txt'  # If dependencies change, rebuild and rescan
+      - '.github/workflows/container-scan.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'Dockerfile'
+      - 'requirements.txt'
+  workflow_dispatch:
+  schedule:
+    # Run every Monday at 08:00 UTC - catches new CVEs in existing images
+    # even when no code has changed (new vulnerabilities are published daily)
+    - cron: '0 8 * * 1'
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  trivy-container-scan:
+    name: 🔍 Trivy Container Vulnerability Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      # ─── Build the Docker image ──────────────────────────────
+      # We need to build the image before we can scan it.
+      # We tag it "demo-app:scan" for identification.
+      - name: 🐳 Build Docker image
+        run: |
+          echo "Building Docker image..."
+          docker build -t demo-app:scan .
+          echo "✅ Image built successfully"
+          docker images demo-app:scan
+
+      # ─── Run Trivy ───────────────────────────────────────────
+      # Trivy checks:
+      #   - OS packages (from the base image)
+      #   - Language packages (from requirements.txt)
+      #   - Dockerfile best practices (non-root user, etc.)
+      - name: 🔍 Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'demo-app:scan'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          
+          # Only report HIGH and CRITICAL vulnerabilities
+          # LOW and MEDIUM would create too much noise
+          severity: 'HIGH,CRITICAL'
+          
+          # Exit code 1 = vulnerabilities found (blocks pipeline)
+          # Exit code 0 = no vulnerabilities found
+          exit-code: '1'
+          
+          # Ignore vulnerabilities that don't have a fix yet
+          # (you can't fix what has no fix available)
+          ignore-unfixed: true
+          
+          # What to scan
+          vuln-type: 'os,library'
+
+      # ─── Also run Trivy for a human-readable table output ────
+      - name: 📊 Trivy scan - table output
+        if: always()
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'demo-app:scan'
+          format: 'table'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+        continue-on-error: true  # Don't fail here, the first scan already did
+
+      # ─── Check Dockerfile best practices ─────────────────────
+      # This checks for things like:
+      #   - Running as root
+      #   - Using latest tag
+      #   - Not using specific image digests
+      - name: 🔍 Trivy Dockerfile config scan
+        if: always()
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: '.'
+          format: 'table'
+          severity: 'HIGH,CRITICAL'
+        continue-on-error: true
+
+      # ─── Upload to GitHub Security tab ──────────────────────
+      - name: 📤 Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+        continue-on-error: true
+
+      - name: 📊 Upload Trivy report artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-report
+          path: trivy-results.sarif
+          retention-days: 30

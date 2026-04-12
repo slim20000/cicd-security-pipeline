@@ -1,0 +1,157 @@
+# .github/workflows/terraform-check.yml
+# ═══════════════════════════════════════════════════════════════
+# TERRAFORM / IaC SECURITY SCANNING PIPELINE
+#
+# Uses Checkov to scan Terraform files for:
+#   - S3 buckets with public access
+#   - Security groups open to 0.0.0.0/0
+#   - Unencrypted databases
+#   - Missing logging configurations
+#   - And 1000+ other infrastructure security checks
+# ═══════════════════════════════════════════════════════════════
+
+name: 🏗️ Terraform Security Check (Checkov)
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - '**.tf'            # Only trigger when Terraform files change
+      - '**.tfvars'
+      - '.github/workflows/terraform-check.yml'  # Or when this workflow changes
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - '**.tf'
+      - '**.tfvars'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  checkov-scan:
+    name: 🔍 Checkov IaC Security Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 📦 Install Checkov
+        run: |
+          pip install checkov
+          checkov --version
+
+      - name: 📁 Create output directory
+        run: mkdir -p security-reports
+
+      # ─── Run Checkov ─────────────────────────────────────────
+      # Checkov checks your Terraform against hundreds of
+      # security policies based on CIS Benchmarks, AWS best
+      # practices, and PCI/HIPAA/SOC2 requirements
+      - name: 🔍 Run Checkov scan
+        id: checkov
+        run: |
+          echo "═══════════════════════════════════════════════════"
+          echo "            CHECKOV IaC SECURITY SCAN"
+          echo "═══════════════════════════════════════════════════"
+          
+          # Run Checkov and capture exit code
+          # Exit code 1 = failures found
+          # Exit code 0 = all checks passed
+          checkov \
+            --directory . \
+            --framework terraform \
+            --output sarif \
+            --output-file-path security-reports/ \
+            --output cli \
+            --compact \
+            --config-file policies/checkov-config/.checkov.yaml \
+            || CHECKOV_EXIT=$?
+          
+          echo "checkov_exit=${CHECKOV_EXIT:-0}" >> $GITHUB_OUTPUT
+          
+          # Generate a summary of findings
+          echo ""
+          echo "═══════════════════════════════════════════════════"
+          echo "                  SCAN SUMMARY"
+          echo "═══════════════════════════════════════════════════"
+          
+          checkov \
+            --directory . \
+            --framework terraform \
+            --output json \
+            --quiet 2>/dev/null | python3 -c "
+          import json, sys
+
+          try:
+              data = json.load(sys.stdin)
+          except:
+              print('Could not parse Checkov output')
+              sys.exit(0)
+
+          summary = data.get('summary', {})
+          passed  = summary.get('passed', 0)
+          failed  = summary.get('failed', 0)
+          skipped = summary.get('skipped', 0)
+
+          print(f'Checks passed:  {passed}')
+          print(f'Checks failed:  {failed}')
+          print(f'Checks skipped: {skipped}')
+          print()
+
+          results = data.get('results', {})
+          failed_checks = results.get('failed_checks', [])
+
+          if failed_checks:
+              print('🔴 Failed checks:')
+              for check in failed_checks[:15]:  # Show first 15
+                  check_id   = check.get('check_id', 'unknown')
+                  check_name = check.get('check_type', check.get('check', {}).get('name', 'unknown'))
+                  resource   = check.get('resource', 'unknown')
+                  file_path  = check.get('file_path', 'unknown')
+                  file_line  = check.get('file_line_range', ['?', '?'])
+                  
+                  print(f'  [{check_id}] {resource}')
+                  print(f'  File: {file_path} (lines {file_line[0]}-{file_line[1]})')
+                  print()
+          " || true
+          
+          # Block the pipeline if Checkov found failures
+          if [ "${CHECKOV_EXIT:-0}" -ne 0 ]; then
+            echo ""
+            echo "❌ PIPELINE BLOCKED: Checkov found security misconfigurations in Terraform code."
+            echo ""
+            echo "How to fix:"
+            echo "  1. Review the failed checks above"
+            echo "  2. Fix the Terraform code to pass the checks"
+            echo "  3. If a check is a false positive, add an exception to policies/checkov-config/.checkov.yaml"
+            exit 1
+          fi
+          
+          echo "✅ All Checkov checks passed!"
+
+      # ─── Upload results to GitHub Security ──────────────────
+      - name: 📤 Upload Checkov results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: security-reports/results_sarif.sarif
+          category: checkov
+        continue-on-error: true  # Don't fail if SARIF upload fails
+
+      - name: 📊 Upload Checkov report artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkov-report
+          path: security-reports/
+          retention-days: 30

@@ -1,0 +1,379 @@
+# .github/workflows/security-scan.yml
+# ═══════════════════════════════════════════════════════════════
+# MAIN SECURITY SCANNING PIPELINE
+# 
+# WHEN IT RUNS:
+#   - On every push to the main branch
+#   - On every Pull Request targeting main
+#   - Manually (workflow_dispatch)
+#
+# WHAT IT DOES:
+#   Job 1: Secret Scanning   → BLOCKS on any secrets found
+#   Job 2: SAST (Semgrep)    → BLOCKS on HIGH/CRITICAL findings
+#   Job 3: Dependency Scan   → BLOCKS on CRITICAL CVEs
+#
+# IMPORTANT: Jobs 2 and 3 only run if Job 1 passes.
+#            No point scanning code that contains secrets.
+# ═══════════════════════════════════════════════════════════════
+
+name: 🔐 Security Scan Pipeline
+
+# ─────────────────────────────────────────────────────────────
+# TRIGGERS: When does this pipeline run?
+# ─────────────────────────────────────────────────────────────
+on:
+  push:
+    branches: [ "main" ]           # Runs when code is pushed to main
+  pull_request:
+    branches: [ "main" ]           # Runs when a PR targets main (most important!)
+  workflow_dispatch:                # Allows manual triggering from GitHub UI
+    inputs:
+      fail_on_findings:
+        description: 'Fail pipeline on security findings?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+# ─────────────────────────────────────────────────────────────
+# PERMISSIONS: What can this workflow access?
+# Security best practice: grant MINIMUM permissions needed.
+# 
+# read = can see but not modify
+# write = can modify
+# none = no access at all
+# ─────────────────────────────────────────────────────────────
+permissions:
+  contents: read          # Read the repository code
+  security-events: write  # Upload findings to GitHub Security tab
+  pull-requests: write    # Comment on PRs with findings
+  actions: read           # Read workflow run info
+
+# ─────────────────────────────────────────────────────────────
+# ENVIRONMENT VARIABLES: Global settings for all jobs
+# ─────────────────────────────────────────────────────────────
+env:
+  # Controls whether security findings BLOCK the pipeline
+  # In production: always true
+  # During initial setup: can be false to gather baseline
+  FAIL_ON_FINDINGS: ${{ github.event.inputs.fail_on_findings || 'true' }}
+
+# ═══════════════════════════════════════════════════════════════
+# JOB 1: SECRET SCANNING
+# ═══════════════════════════════════════════════════════════════
+jobs:
+  secret-scanning:
+    name: 🔑 Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest   # GitHub-hosted Ubuntu runner (free)
+    
+    steps:
+      # ─── Step 1: Get the code ───────────────────────────────
+      # "Checkout" means: download the repository code onto the runner
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+        with:
+          # fetch-depth: 0 means get ALL git history
+          # This is important for Gitleaks - it scans the entire
+          # commit history, not just the current state
+          fetch-depth: 0
+
+      # ─── Step 2: Run Gitleaks ───────────────────────────────
+      - name: 🔍 Scan for secrets (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITHUB_TOKEN is automatically provided by GitHub Actions
+          # It allows Gitleaks to post comments on PRs
+          # You do NOT need to create this secret yourself
+          
+          # GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          # Only needed for private repos on paid plans
+          # For public repos or learning: not required
+        
+      # ─── Step 3: Upload results as artifact ──────────────────
+      # This saves the scan report so you can download it later
+      - name: 📊 Upload Gitleaks report
+        uses: actions/upload-artifact@v4
+        if: always()  # Upload even if the scan failed (so you can see what was found)
+        with:
+          name: gitleaks-report
+          path: results.sarif
+          retention-days: 30  # Keep the report for 30 days
+
+# ═══════════════════════════════════════════════════════════════
+# JOB 2: STATIC APPLICATION SECURITY TESTING (SAST)
+# ═══════════════════════════════════════════════════════════════
+  sast-semgrep:
+    name: 🧪 SAST - Static Code Analysis (Semgrep)
+    runs-on: ubuntu-latest
+    
+    # This job ONLY runs if the secret scanning job passed
+    # Why? No point doing more analysis on code that already has secrets
+    needs: secret-scanning
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      # ─── Set up Python ──────────────────────────────────────
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'  # Cache pip packages to speed up future runs
+
+      # ─── Install Semgrep ─────────────────────────────────────
+      - name: 📦 Install Semgrep
+        run: pip install semgrep
+
+      # ─── Create output directory ────────────────────────────
+      - name: 📁 Create output directory
+        run: mkdir -p security-reports
+
+      # ─── Run Semgrep SAST scan ───────────────────────────────
+      # We use two rulesets:
+      # 1. p/python - General Python security rules
+      # 2. p/owasp-top-ten - OWASP Top 10 vulnerabilities
+      #    (SQLi, XSS, XXE, SSRF, etc.)
+      - name: 🔍 Run Semgrep SAST scan
+        run: |
+          semgrep \
+            --config=p/python \
+            --config=p/owasp-top-ten \
+            --config=policies/semgrep-rules/ \
+            --sarif \
+            --output=security-reports/semgrep-results.sarif \
+            --json \
+            --output=security-reports/semgrep-results.json \
+            --severity=WARNING \
+            --severity=ERROR \
+            --metrics=off \
+            --no-rewrite-rule-ids \
+            . || SEMGREP_EXIT=$?
+          
+          # Parse results to show a human-readable summary
+          echo "═══════════════════════════════════════════"
+          echo "           SEMGREP SCAN SUMMARY"
+          echo "═══════════════════════════════════════════"
+          
+          if [ -f security-reports/semgrep-results.json ]; then
+            python3 -c "
+          import json, sys
+
+          with open('security-reports/semgrep-results.json') as f:
+              data = json.load(f)
+
+          results = data.get('results', [])
+          errors = [r for r in results if r.get('extra', {}).get('severity') == 'ERROR']
+          warnings = [r for r in results if r.get('extra', {}).get('severity') == 'WARNING']
+
+          print(f'Total findings: {len(results)}')
+          print(f'  HIGH/CRITICAL (ERROR): {len(errors)}')
+          print(f'  MEDIUM (WARNING):      {len(warnings)}')
+          print()
+
+          if errors:
+              print('🔴 HIGH/CRITICAL findings (these would BLOCK a PR):')
+              for r in errors[:10]:  # Show first 10
+                  path = r.get('path', 'unknown')
+                  line = r.get('start', {}).get('line', '?')
+                  msg  = r.get('extra', {}).get('message', 'No message')[:80]
+                  rule = r.get('check_id', 'unknown')
+                  print(f'  • {path}:{line} [{rule}]')
+                  print(f'    {msg}')
+                  print()
+
+          if warnings:
+              print('🟡 MEDIUM findings (warning only):')
+              for r in warnings[:5]:
+                  path = r.get('path', 'unknown')
+                  line = r.get('start', {}).get('line', '?')
+                  msg  = r.get('extra', {}).get('message', 'No message')[:80]
+                  print(f'  • {path}:{line} - {msg}')
+          "
+          fi
+          
+          # Exit with failure if HIGH/CRITICAL findings exist AND fail_on_findings is true
+          if [ "${FAIL_ON_FINDINGS}" = "true" ] && [ "${SEMGREP_EXIT:-0}" -ne 0 ]; then
+            echo "❌ PIPELINE BLOCKED: HIGH/CRITICAL Semgrep findings detected."
+            exit 1
+          fi
+
+      # ─── Upload SARIF to GitHub Security tab ─────────────────
+      # SARIF = Static Analysis Results Interchange Format
+      # GitHub can read this format and display findings in the
+      # Security > Code scanning alerts tab of your repo
+      - name: 📤 Upload Semgrep results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: security-reports/semgrep-results.sarif
+          category: semgrep
+
+      - name: 📊 Upload Semgrep report artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep-report
+          path: security-reports/
+          retention-days: 30
+
+# ═══════════════════════════════════════════════════════════════
+# JOB 3: DEPENDENCY VULNERABILITY SCANNING
+# ═══════════════════════════════════════════════════════════════
+  dependency-scan:
+    name: 📦 Dependency Vulnerability Scan (pip-audit)
+    runs-on: ubuntu-latest
+    needs: secret-scanning  # Also waits for secret scan to pass
+    
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 📦 Install pip-audit
+        run: pip install pip-audit
+
+      - name: 🔍 Scan Python dependencies
+        run: |
+          echo "═══════════════════════════════════════════"
+          echo "        DEPENDENCY VULNERABILITY SCAN"
+          echo "═══════════════════════════════════════════"
+          
+          mkdir -p security-reports
+          
+          # pip-audit scans your requirements.txt against 
+          # the PyPI Advisory Database (a public database of
+          # known vulnerabilities in Python packages)
+          pip-audit \
+            --requirement requirements.txt \
+            --format=json \
+            --output=security-reports/pip-audit-results.json \
+            --progress-spinner=off \
+            || PIP_AUDIT_EXIT=$?
+          
+          # Also output human-readable format
+          pip-audit \
+            --requirement requirements.txt \
+            --progress-spinner=off \
+            || true
+          
+          # Analyze results
+          python3 -c "
+          import json, sys
+
+          try:
+              with open('security-reports/pip-audit-results.json') as f:
+                  data = json.load(f)
+          except:
+              print('No results file found')
+              sys.exit(0)
+
+          deps = data.get('dependencies', [])
+          vulnerable = [d for d in deps if d.get('vulns')]
+
+          critical_vulns = []
+          for dep in vulnerable:
+              for v in dep.get('vulns', []):
+                  aliases = v.get('aliases', [])
+                  # Flag any vulnerability with a CVE as potentially critical
+                  cve_aliases = [a for a in aliases if a.startswith('CVE-')]
+                  critical_vulns.append({
+                      'package': dep['name'],
+                      'version': dep['version'],
+                      'id': v['id'],
+                      'fix': v.get('fix_versions', ['No fix available']),
+                      'cves': cve_aliases
+                  })
+
+          print(f'Packages scanned: {len(deps)}')
+          print(f'Vulnerable packages: {len(vulnerable)}')
+          print()
+
+          if critical_vulns:
+              print('🔴 Vulnerabilities found:')
+              for v in critical_vulns:
+                  print(f'  Package: {v[\"package\"]} {v[\"version\"]}')
+                  print(f'  Vuln ID: {v[\"id\"]}')
+                  if v[\"cves\"]:
+                      print(f'  CVEs:    {\", \".join(v[\"cves\"])}')
+                  fix = v[\"fix\"]
+                  if isinstance(fix, list):
+                      fix_str = \", \".join(fix) if fix else \"No fix available\"
+                  else:
+                      fix_str = str(fix)
+                  print(f'  Fix:     Upgrade to {fix_str}')
+                  print()
+          else:
+              print('✅ No vulnerable packages found.')
+          "
+          
+          if [ "${FAIL_ON_FINDINGS}" = "true" ] && [ "${PIP_AUDIT_EXIT:-0}" -ne 0 ]; then
+            echo "❌ PIPELINE BLOCKED: Vulnerable dependencies detected."
+            exit 1
+          fi
+
+      - name: 📊 Upload dependency scan report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-scan-report
+          path: security-reports/
+          retention-days: 30
+
+# ═══════════════════════════════════════════════════════════════
+# JOB 4: SUMMARY JOB
+# This job collects the results of all other jobs and posts
+# a summary comment on the Pull Request
+# ═══════════════════════════════════════════════════════════════
+  security-summary:
+    name: 📋 Security Scan Summary
+    runs-on: ubuntu-latest
+    needs: [secret-scanning, sast-semgrep, dependency-scan]
+    if: always()  # Always run, even if previous jobs failed
+    
+    steps:
+      - name: 📋 Generate pipeline summary
+        run: |
+          SECRET_STATUS="${{ needs.secret-scanning.result }}"
+          SAST_STATUS="${{ needs.sast-semgrep.result }}"
+          DEP_STATUS="${{ needs.dependency-scan.result }}"
+          
+          # Convert status to emoji
+          status_emoji() {
+            case $1 in
+              success) echo "✅" ;;
+              failure) echo "❌" ;;
+              skipped) echo "⏭️" ;;
+              *)        echo "⚠️" ;;
+            esac
+          }
+          
+          echo "## 🔐 Security Scan Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔑 Secret Scanning (Gitleaks) | $(status_emoji $SECRET_STATUS) $SECRET_STATUS |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🧪 SAST - Semgrep | $(status_emoji $SAST_STATUS) $SAST_STATUS |" >> $GITHUB_STEP_SUMMARY
+          echo "| 📦 Dependency Scan | $(status_emoji $DEP_STATUS) $DEP_STATUS |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          # Overall status
+          if [[ "$SECRET_STATUS" == "success" && "$SAST_STATUS" == "success" && "$DEP_STATUS" == "success" ]]; then
+            echo "### ✅ All security checks passed - PR is safe to merge" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "### ❌ One or more security checks failed - PR is BLOCKED" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**What to do:**" >> $GITHUB_STEP_SUMMARY
+            echo "1. Click on the failed job(s) above to see the specific findings" >> $GITHUB_STEP_SUMMARY
+            echo "2. Fix the issues in your code" >> $GITHUB_STEP_SUMMARY
+            echo "3. Commit the fixes and push - the pipeline will re-run automatically" >> $GITHUB_STEP_SUMMARY
+            echo "4. If you believe a finding is a false positive, see [docs/adding-exceptions.md](docs/adding-exceptions.md)" >> $GITHUB_STEP_SUMMARY
+          fi

@@ -1,0 +1,28 @@
+# .gitleaks.toml
+# Gitleaks configuration file
+# This file defines EXCEPTIONS (allow-lists) for known false positives
+#
+# IMPORTANT: Never use allow-lists to bypass REAL secrets.
+# Only use them for:
+#   - Test files with obviously fake credentials (for demo/learning)
+#   - Generated documentation with example values
+#   - Known patterns that are not real secrets
+
+title = "Gitleaks Configuration"
+
+[allowlist]
+  description = "Demo project exceptions - ONLY for learning purposes"
+  
+  # Regex patterns to ignore
+  regexes = [
+    # Ignore obviously fake example values in comments
+    '''EXAMPLE''',
+    '''example''',
+    '''AKIAIOSFODNN7EXAMPLE''',  # AWS documentation example key
+  ]
+  
+  # Specific files to exclude from scanning
+  # paths = ["docs/examples/"]
+  
+  # Commits to exclude (use for historical cleanup)
+  # commits = [""]

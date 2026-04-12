@@ -1,0 +1,70 @@
+# policies/checkov-config/.checkov.yaml
+# Checkov configuration file
+# 
+# This file controls which checks Checkov runs and which it skips.
+# IMPORTANT: Every skipped check MUST have a documented reason.
+# In a real company, exceptions are reviewed quarterly.
+
+# ─────────────────────────────────────────────────────────────
+# GLOBAL SETTINGS
+# ─────────────────────────────────────────────────────────────
+
+# Only scan these frameworks
+framework:
+  - terraform
+
+# Show only failed checks in output (reduces noise)
+compact: true
+quiet: false
+
+# Output format for CLI
+output: cli
+
+# ─────────────────────────────────────────────────────────────
+# CHECKS TO SKIP (with justifications)
+# Format: "CHECK_ID: Reason for skipping"
+#
+# SECURITY RULE: Each skip needs:
+#   1. The check ID
+#   2. Why it's skipped  
+#   3. Who approved it (in a real company: your security team)
+#   4. When the exception expires (review quarterly)
+# ─────────────────────────────────────────────────────────────
+skip-check:
+  # CKV_AWS_143: S3 bucket replication
+  # REASON: This is a demo project. Replication adds cost.
+  # REVIEW DATE: 2025-01-01
+  # APPROVED BY: Demo project - no approval needed
+  - CKV_AWS_143
+
+  # CKV_AWS_144: S3 cross-region replication  
+  # REASON: Demo project - single region
+  # REVIEW DATE: 2025-01-01
+  - CKV_AWS_144
+  
+  # CKV_AWS_145: S3 bucket uses customer-managed KMS key
+  # REASON: Demo project - SSE-S3 is sufficient for learning
+  # REVIEW DATE: 2025-01-01
+  - CKV_AWS_145
+
+# ─────────────────────────────────────────────────────────────
+# CHECKS TO ALWAYS RUN (even if they'd normally be skipped)
+# These are our critical security requirements - non-negotiable
+# ─────────────────────────────────────────────────────────────
+# Note: By not listing them in skip-check, they will always run.
+# Critical checks that must ALWAYS pass:
+#   CKV_AWS_18  - S3 access logging
+#   CKV_AWS_20  - S3 public access block
+#   CKV_AWS_24  - Security group: no port 22 open to 0.0.0.0/0
+#   CKV_AWS_25  - Security group: no port 3389 open to 0.0.0.0/0
+#   CKV_AWS_17  - RDS encryption at rest
+#   CKV_AWS_157 - RDS deletion protection
+
+# ─────────────────────────────────────────────────────────────
+# SEVERITY LEVELS
+# Only fail the pipeline on HIGH and CRITICAL findings
+# MEDIUM and LOW are warnings only
+# ─────────────────────────────────────────────────────────────
+# Note: Checkov doesn't natively support severity-based filtering
+# in the same way, but this documents our intended policy.
+# The workflow YAML handles the actual blocking logic.

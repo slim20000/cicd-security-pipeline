@@ -1,0 +1,89 @@
+# policies/semgrep-rules/custom-security-rules.yaml
+# Custom Semgrep rules specific to this project
+#
+# These rules are IN ADDITION to the public rulesets we use
+# (p/python, p/owasp-top-ten).
+#
+# When to write custom rules:
+#   - You have company-specific patterns to detect
+#   - A public rule has too many false positives for your codebase
+#   - You want to enforce internal coding standards
+#
+# Semgrep rule documentation: https://semgrep.dev/docs/writing-rules/
+
+rules:
+
+  # ─────────────────────────────────────────────────────────────
+  # RULE 1: Detect hardcoded database passwords
+  # ─────────────────────────────────────────────────────────────
+  - id: hardcoded-db-password
+    patterns:
+      - pattern: |
+          $VAR = "..."
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: '.*(password|passwd|pwd|secret|token|key).*'
+      - metavariable-regex:
+          metavariable: "..."
+          regex: '.{8,}'  # At least 8 characters (likely a real value, not a placeholder)
+    message: |
+      Potential hardcoded credential detected in variable '$VAR'.
+      
+      RISK: Credentials committed to git are permanent - even if deleted later,
+      they remain in git history and could be found by an attacker.
+      
+      FIX: Use environment variables or a secrets manager:
+        - AWS Secrets Manager
+        - Environment variables: os.environ.get('DB_PASSWORD')
+        - GitHub Secrets (for CI/CD)
+    languages: [python]
+    severity: ERROR  # ERROR = blocks PR
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  # ─────────────────────────────────────────────────────────────
+  # RULE 2: Detect use of shell=True with user input (command injection)
+  # ─────────────────────────────────────────────────────────────
+  - id: subprocess-shell-true-with-variable
+    pattern: subprocess.run($CMD, shell=True, ...)
+    message: |
+      Potential command injection: subprocess.run() with shell=True.
+      
+      RISK: If $CMD contains any user-controlled input, an attacker can 
+      inject arbitrary shell commands. Example: host="google.com; rm -rf /"
+      
+      FIX: 
+        1. Use shell=False (default) and pass arguments as a list:
+           subprocess.run(["ping", "-c", "1", host])
+        2. Validate/sanitize input before use
+        3. Use shlex.quote() if shell=True is unavoidable
+    languages: [python]
+    severity: ERROR
+    metadata:
+      category: security
+      cwe: "CWE-78: OS Command Injection"
+      owasp: "A03:2021 - Injection"
+
+  # ─────────────────────────────────────────────────────────────
+  # RULE 3: Detect Flask debug mode in production code
+  # ─────────────────────────────────────────────────────────────
+  - id: flask-debug-true
+    pattern: app.run(..., debug=True, ...)
+    message: |
+      Flask debug mode is enabled.
+      
+      RISK: debug=True enables the Werkzeug interactive debugger, which
+      allows arbitrary Python code execution if exposed to the internet.
+      It also exposes detailed stack traces.
+      
+      FIX: 
+        - Never use debug=True in production
+        - Use environment variables: debug=os.environ.get('FLASK_DEBUG', 'false') == 'true'
+        - Use a production WSGI server (gunicorn, uWSGI) instead of app.run()
+    languages: [python]
+    severity: WARNING  # WARNING = alerts but doesn't block
+    metadata:
+      category: security
+      cwe: "CWE-94: Code Injection"
